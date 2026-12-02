@@ -14,6 +14,34 @@ The protocol comes from the independent reverse engineering in
 (MIT), which documents the white-label ODM board these products share. This is a clean
 re-implementation in Python, so it runs on Windows, macOS and Linux.
 
+## macOS setup (MacBook)
+
+```bash
+brew install python ffmpeg            # ffmpeg only needed for `live` / playing recordings
+cd tools/star-glasses
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python starglasses.py scan
+```
+
+Mac specifics:
+
+* **Bluetooth permission:** the first run pops up "Terminal would like to use Bluetooth".
+  Allow it. If you missed it: System Settings → Privacy & Security → Bluetooth → enable your
+  terminal app (Terminal, iTerm, VS Code…), then restart the terminal.
+* **No MAC addresses on macOS:** CoreBluetooth shows each device as a per-Mac UUID. `scan` prints
+  it. Pass that to `--address`, or just use `--name`.
+* **Unpair from the iPhone first:** if the glasses are connected to your phone (vendor app open or
+  in the background), the Mac won't see them. Force-quit the app or turn off the phone's Bluetooth.
+* **Wi-Fi download/live:** the tool finds your Wi-Fi interface itself (`networksetup`), joins the
+  glasses' hotspot, and rejoins your previous network afterwards. macOS 14.4+ sometimes hides the
+  current network name from command-line tools. If it can't tell, pass `--home-wifi "MyNetwork"`.
+* **Local Network permission (macOS 15+):** if the download says it can't reach
+  `192.168.169.1` although you're on the glasses' Wi-Fi, allow your terminal app under System
+  Settings → Privacy & Security → Local Network.
+* **Cross-check option:** the upstream project is itself a macOS Swift tool. If something
+  behaves oddly, its `--validate` suite on the same Mac is a good second opinion.
+
 ## Step 0: check your glasses speak this protocol
 
 The upstream work was done on "Eyevue E09" glasses. Star Glasses are believed to be the same

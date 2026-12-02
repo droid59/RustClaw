@@ -273,11 +273,50 @@ async def cmd_raw(args):
 
 # --- Wi-Fi bulk download ------------------------------------------------------------------------
 
-def join_wifi(ssid: str, password: str) -> bool:
+def mac_wifi_interface() -> str:
+    """The Wi-Fi device on macOS (en0 on most MacBooks, but not guaranteed)."""
+    out = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True).stdout
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() in ("Hardware Port: Wi-Fi", "Hardware Port: AirPort") and i + 1 < len(lines):
+            return lines[i + 1].split(":", 1)[1].strip()
+    return "en0"
+
+
+def current_wifi() -> str | None:
+    """Best effort. macOS 14.4+ may hide the SSID from command-line tools; then returns None."""
+    try:
+        if platform.system() == "Darwin":
+            out = subprocess.run(["networksetup", "-getairportnetwork", mac_wifi_interface()],
+                                 capture_output=True, text=True).stdout
+            if "Current Wi-Fi Network:" in out:
+                return out.split(":", 1)[1].strip() or None
+        elif platform.system() == "Linux":
+            out = subprocess.run(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"],
+                                 capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                if line.startswith("yes:"):
+                    return line[4:] or None
+    except Exception:
+        pass
+    return None
+
+
+def join_wifi(ssid: str, password: str | None) -> bool:
+    """Join `ssid`. password=None rejoins a known network (macOS keychain / saved profile)."""
     system = platform.system()
     try:
-        if system == "Windows":
-            profile = f"""<?xml version="1.0"?>
+        if system == "Darwin":
+            cmd = ["networksetup", "-setairportnetwork", mac_wifi_interface(), ssid]
+            if password:
+                cmd.append(password)
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            # networksetup exits 0 even on failure; it prints an error instead.
+            if res.returncode != 0 or "Error" in res.stdout or "Could not" in res.stdout:
+                raise RuntimeError((res.stdout + res.stderr).strip())
+        elif system == "Windows":
+            if password:
+                profile = f"""<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
  <name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>
  <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
@@ -285,19 +324,26 @@ def join_wifi(ssid: str, password: str) -> bool:
  <encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
  <sharedKey><keyType>passPhrase</keyType><protected>false</protected>
  <keyMaterial>{password}</keyMaterial></sharedKey></security></MSM></WLANProfile>"""
-            xml = Path(os.environ.get("TEMP", ".")) / "starglasses_wlan.xml"
-            xml.write_text(profile)
-            subprocess.run(["netsh", "wlan", "add", "profile", f"filename={xml}"], check=True,
-                           capture_output=True)
+                xml = Path(os.environ.get("TEMP", ".")) / "starglasses_wlan.xml"
+                xml.write_text(profile)
+                subprocess.run(["netsh", "wlan", "add", "profile", f"filename={xml}"], check=True,
+                               capture_output=True)
             subprocess.run(["netsh", "wlan", "connect", f"name={ssid}"], check=True, capture_output=True)
-        elif system == "Darwin":
-            subprocess.run(["networksetup", "-setairportnetwork", "en0", ssid, password], check=True)
         else:
-            subprocess.run(["nmcli", "dev", "wifi", "connect", ssid, "password", password], check=True)
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid] + (["password", password] if password else [])
+            subprocess.run(cmd, check=True, capture_output=True)
         return True
     except Exception as exc:
-        print(f"[wifi] automatic join failed: {exc}")
+        print(f"[wifi] could not join '{ssid}': {exc}")
         return False
+
+
+def restore_wifi(home: str | None) -> None:
+    if not home:
+        print("Reconnect to your normal Wi-Fi when done (or pass --home-wifi NAME next time).")
+        return
+    print(f"Rejoining '{home}'...")
+    join_wifi(home, None)
 
 
 def http_get(path: str, timeout: float = 30) -> bytes:
@@ -322,6 +368,7 @@ async def cmd_download(args):
             sys.exit("Glasses did not open their Wi-Fi hotspot.")
         ssid = P.decode_ssid(reply.payload)
         print(f"Glasses hotspot: SSID '{ssid}', password '{P.WIFI_AP_PASSWORD}'")
+        home = args.home_wifi or current_wifi()
         if args.no_auto_join or not join_wifi(ssid, P.WIFI_AP_PASSWORD):
             input(f"Join Wi-Fi '{ssid}' (password {P.WIFI_AP_PASSWORD}) manually, then press Enter...")
 
@@ -333,7 +380,8 @@ async def cmd_download(args):
             except Exception:
                 await asyncio.sleep(2)
         else:
-            sys.exit(f"Could not reach http://{P.WIFI_AP_HOST}/app/getfilelist")
+            sys.exit(f"Could not reach http://{P.WIFI_AP_HOST}/app/getfilelist. On macOS 15+, allow "
+                     "your terminal app under System Settings > Privacy & Security > Local Network.")
 
         out_dir = Path(args.out or f"glasses_media_{stamp()}")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -357,7 +405,9 @@ async def cmd_download(args):
             await g.send(P.FILE_DOWNLOAD_FINISH, [P.DOWNLOAD_FINISH, P.DOWNLOAD_NOT_CLEAR])
         else:
             await g.send(P.FILE_DOWNLOAD_FINISH, [P.DOWNLOAD_FINISH_PARTIAL, min(ok, 255)])
-        print(f"Downloaded {ok}/{len(names)}. Reconnect to your normal Wi-Fi when done.")
+        print(f"Downloaded {ok}/{len(names)}.")
+        if not args.no_auto_join:
+            restore_wifi(home)
     await with_glasses(args, body)
 
 
@@ -382,7 +432,8 @@ async def cmd_live(args):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", help="substring of the glasses' BLE name (default: match service AA12)")
-    ap.add_argument("--address", help="BLE address (Windows/Linux) or UUID (macOS)")
+    ap.add_argument("--address", help="BLE MAC address (Windows/Linux) or the per-Mac device UUID "
+                    "shown by `scan` (macOS never exposes MAC addresses)")
     ap.add_argument("--scan-time", type=float, default=10.0)
     ap.add_argument("--no-time-sync", action="store_true", help="don't set the glasses' clock on connect")
     ap.add_argument("-v", "--verbose", action="store_true", help="print every frame sent/received")
@@ -405,6 +456,7 @@ def main() -> None:
     p.add_argument("-o", "--out")
     p.add_argument("--clear", action="store_true", help="delete from glasses after ALL files saved")
     p.add_argument("--no-auto-join", action="store_true")
+    p.add_argument("--home-wifi", help="network to rejoin afterwards (auto-detected when macOS allows)")
     p = sub.add_parser("live", help="start the RTSP live camera view")
     p.add_argument("--no-auto-join", action="store_true")
     p = sub.add_parser("raw", help="send a raw command, e.g. raw 17 00")
